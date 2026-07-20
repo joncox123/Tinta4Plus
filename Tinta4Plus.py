@@ -24,14 +24,28 @@ import subprocess
 import sys
 import os
 import time
-import threading
 import logging
 import webbrowser
 import json
+import grp
+import shutil
+from multiprocessing import Process, Pipe
 from datetime import datetime
+
+from event_watcher import watch_events
 
 from HelperClient import HelperClient
 from DisplayManager import DisplayManager
+from mode_switch import (
+    _apply_input_mode,
+    get_display_state,
+    reconcile_touch,
+    save_orientation_preference,
+    switch_to_eink,
+    switch_to_oled,
+)
+
+LOG_FILE = '/tmp/TintaHelper.log'
 
 class FloatingRefreshButton:
     """Floating refresh button window that stays on top"""
@@ -167,10 +181,10 @@ class FloatingRefreshButton:
 class EInkControlGUI:
     # Version
     VERSION = "0.1.0 alpha"
+    ACTIVATION_RECONCILE_DEBOUNCE_SECONDS = 0.5
 
     # Configuration
-    SOCKET_PATH = '/tmp/tinta4plus.sock'
-    KEEPALIVE_INTERVAL = 2.4  # seconds (send keepalive every 2.4s, watchdog is 20s)
+    SOCKET_PATH = '/run/tinta4plus.sock'
     SOCKET_TIMEOUT = 10.0  # seconds
     CONFIG_DIR = os.path.expanduser("~/.config/Tinta4Plus")
     SETTINGS_FILE = os.path.join(os.path.expanduser("~/.config/Tinta4Plus"), "settings")
@@ -195,11 +209,10 @@ class EInkControlGUI:
         self.root = root
         self.root.title("ThinkBook E-Ink Control")
         self.root.geometry("600x700")
+        self._set_window_icon()
 
         # Helper client
         self.helper = HelperClient(logger)
-        self.keepalive_after_id = None
-        self.helper_process = None
 
         # Managers
         self.display_mgr = DisplayManager(logger)
@@ -221,9 +234,25 @@ class EInkControlGUI:
 
         # Display scaling (from settings)
         self.display_scale = settings['display_scale']
+        self.orientation_rotation = None
+
+        # Live state reconciliation + helper notifications
+        self._live_sync_state = {
+            "display_mode": None,
+            "lid_closed": None,
+            "inhibitor_running": False,
+            "last_eink_orientation": None,
+        }
+        self._event_watcher_conn = None
+        self._event_watcher_process = None
+        self._event_watcher_poll_job = None
+        self._lid_inhibitor_process = None
 
         # Build UI
         self.build_ui()
+        self._last_activation_reconcile_at = None
+
+        EInkControlGUI._bind_activation_reconcile(self, self.root)
 
         # Apply loaded settings to UI controls after they're created
         self.scale_var.set(self.display_scale)
@@ -237,47 +266,6 @@ class EInkControlGUI:
 
         # Initialize helper after short delay
         self.root.after(500, self.initialize_helper)
-
-    def set_xfce_theme(self, theme_name):
-        """Set XFCE theme programmatically.
-
-        Args:
-            theme_name: Theme name like 'HighContrast' or 'Adwaita-dark'
-
-        Returns:
-            bool: True if successful, False otherwise
-        """
-        try:
-            subprocess.run([
-                'xfconf-query',
-                '-c', 'xsettings',
-                '-p', '/Net/ThemeName',
-                '-s', theme_name
-            ], check=True, capture_output=True)
-            self.log_message(f"Switched to {theme_name} theme")
-            return True
-        except subprocess.CalledProcessError as e:
-            self.log_message(f"Failed to set theme: {e}", level='error')
-            return False
-        except FileNotFoundError:
-            self.log_message("xfconf-query not found (not running XFCE?)", level='error')
-            return False
-
-    def get_current_theme(self):
-        """Get the current XFCE theme.
-
-        Returns:
-            str: Current theme name, or None if failed
-        """
-        try:
-            result = subprocess.run([
-                'xfconf-query',
-                '-c', 'xsettings',
-                '-p', '/Net/ThemeName'
-            ], capture_output=True, text=True, check=True)
-            return result.stdout.strip()
-        except:
-            return None
 
     def load_settings(self):
         """Load settings from configuration file"""
@@ -396,9 +384,18 @@ class EInkControlGUI:
                                       state='disabled')
         self.btn_refresh.grid(row=1, column=0, columnspan=2, padx=5, pady=5, sticky=(tk.W, tk.E))
 
+        # Orientation button
+        self.orientation_toggle_btn = ttk.Button(
+            display_frame,
+            text="Orientation: Landscape",
+            command=self.on_orientation_toggled,
+            state='disabled',
+        )
+        self.orientation_toggle_btn.grid(row=2, column=0, columnspan=2, padx=5, pady=5, sticky=(tk.W, tk.E))
+
         # Mode buttons (Dynamic and Reading)
         mode_frame = ttk.Frame(display_frame)
-        mode_frame.grid(row=2, column=0, columnspan=2, padx=5, pady=5, sticky=(tk.W, tk.E))
+        mode_frame.grid(row=3, column=0, columnspan=2, padx=5, pady=5, sticky=(tk.W, tk.E))
         mode_frame.columnconfigure(0, weight=1)
         mode_frame.columnconfigure(1, weight=1)
 
@@ -414,10 +411,10 @@ class EInkControlGUI:
 
         # Refresh period slider
         refresh_period_label = ttk.Label(display_frame, text="Refresh period (s):")
-        refresh_period_label.grid(row=3, column=0, sticky=tk.W, padx=5, pady=5)
+        refresh_period_label.grid(row=4, column=0, sticky=tk.W, padx=5, pady=5)
 
         refresh_period_container = ttk.Frame(display_frame)
-        refresh_period_container.grid(row=3, column=1, sticky=(tk.W, tk.E), padx=5, pady=5)
+        refresh_period_container.grid(row=4, column=1, sticky=(tk.W, tk.E), padx=5, pady=5)
         refresh_period_container.columnconfigure(0, weight=1)
 
         self.refresh_period_var = tk.IntVar(value=15)
@@ -432,10 +429,10 @@ class EInkControlGUI:
 
         # Display scale slider
         scale_label = ttk.Label(display_frame, text="Display Scale:")
-        scale_label.grid(row=4, column=0, sticky=tk.W, padx=5, pady=5)
+        scale_label.grid(row=5, column=0, sticky=tk.W, padx=5, pady=5)
 
         scale_container = ttk.Frame(display_frame)
-        scale_container.grid(row=4, column=1, sticky=(tk.W, tk.E), padx=5, pady=5)
+        scale_container.grid(row=5, column=1, sticky=(tk.W, tk.E), padx=5, pady=5)
 
         # Autoswitch theme checkbox
         self.autoswitch_theme_var = tk.BooleanVar(value=True)
@@ -445,7 +442,7 @@ class EInkControlGUI:
             variable=self.autoswitch_theme_var,
             command=self.on_autoswitch_theme_changed
         )
-        self.autoswitch_theme_checkbox.grid(row=5, column=0, columnspan=2, sticky=tk.W, padx=5, pady=5)
+        self.autoswitch_theme_checkbox.grid(row=6, column=0, columnspan=2, sticky=tk.W, padx=5, pady=5)
         scale_container.columnconfigure(0, weight=1)
 
         self.scale_var = tk.DoubleVar(value=1.75)
@@ -576,155 +573,243 @@ class EInkControlGUI:
     def show_info_dialog(self, message):
         """Show info dialog"""
         messagebox.showinfo("Information", message)
-    
-    def initialize_helper(self):
-        """Initialize connection to helper daemon"""
-        # First try to connect to existing helper
-        if os.path.exists(self.SOCKET_PATH):
-            try:
-                if self.helper.connect(self.SOCKET_PATH, timeout=self.SOCKET_TIMEOUT):
-                    self.update_status("Connected to helper daemon")
-                    self.log_message("Connected to existing helper daemon")
-                    self.start_keepalive()
-                    return
-            except Exception as e:
-                self.log_message(f"Failed to connect to existing socket: {e}")
-                # Remove stale socket
-                try:
-                    os.remove(self.SOCKET_PATH)
-                except:
-                    pass
-        
-        # No existing helper, launch it
-        self.log_message("Helper daemon not found, launching...")
-        self.update_status("Launching helper daemon (password required)...")
-        
-        # Launch helper via pkexec in background
-        threading.Thread(target=self._launch_helper_thread, daemon=True).start()
-    
-    def _launch_helper_thread(self):
-        """Launch helper daemon in background thread"""
-        try:
-            # Determine helper script path
-            helper_path = self.HELPER_SCRIPT
-            
-            # If not installed, try relative to this script
-            if not os.path.exists(helper_path):
-                script_dir = os.path.dirname(os.path.abspath(__file__))
-                helper_path = os.path.join(script_dir, 'thinkbook-eink-helper.py')
-            
-            if not os.path.exists(helper_path):
-                self.root.after(0, self._helper_launch_failed, "Helper script not found")
-                return
-            
-            # Launch via pkexec (will show password prompt)
-            self.helper_process = subprocess.Popen(
-                ['pkexec', 'python3', helper_path],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE
-            )
-            
-            # Wait a moment for helper to start
-            time.sleep(1.5)
-            
-            # Try to connect
-            max_attempts = 10
-            for attempt in range(max_attempts):
-                if os.path.exists(self.SOCKET_PATH):
-                    if self.helper.connect(self.SOCKET_PATH, timeout=self.SOCKET_TIMEOUT):
-                        self.root.after(0, self._helper_launch_success)
-                        return
-                time.sleep(0.5)
-            
-            self.root.after(0, self._helper_launch_failed, 
-                          "Helper started but socket not available")
-            
-        except Exception as e:
-            self.root.after(0, self._helper_launch_failed, str(e))
-    
-    def _helper_launch_success(self):
-        """Called when helper successfully launched"""
-        self.update_status("Connected to helper daemon")
-        self.log_message("Helper daemon launched successfully")
-        self.start_keepalive()
 
-        # Check EC status
-        self.root.after(500, self.check_ec_status)
-    
-    def _helper_launch_failed(self, error):
-        """Called when helper launch failed"""
-        self.update_status(f"Failed to launch helper: {error}", error=True)
-        self.log_message(f"ERROR: Failed to launch helper - {error}", level='error')
-        self.show_error_dialog(
-            f"Failed to launch helper daemon:\n\n{error}\n\n"
-            "Make sure you entered the correct password."
-        )
-    
-    def start_keepalive(self):
-        """Start periodic keepalive messages"""
-        if self.keepalive_after_id:
-            self.root.after_cancel(self.keepalive_after_id)
-        
-        self.keepalive_after_id = self.root.after(
-            int(self.KEEPALIVE_INTERVAL * 1000),
-            self.send_keepalive
-        )
-        self.logger.info(f"Started keepalive timer ({self.KEEPALIVE_INTERVAL}s interval)")
-    
-    def send_keepalive(self):
-        """Send keepalive message to helper"""
-        if not self.helper.is_connected():
-            self.update_status("Helper disconnected - attempting restart...", error=True)
-            self.log_message("Helper disconnected, attempting to restart...", level='error')
-            self.attempt_helper_restart()
-            return  # Don't schedule next keepalive
-        
-        try:
-            response = self.helper.send_command('keepalive')
-            if not response or not response.get('success'):
-                self.logger.warning("Keepalive failed")
-                self.log_message("Keepalive failed, restarting helper...", level='error')
-                self.attempt_helper_restart()
-                return
-            
-            # Schedule next keepalive
-            self.keepalive_after_id = self.root.after(
-                int(self.KEEPALIVE_INTERVAL * 1000),
-                self.send_keepalive
-            )
-            
-        except Exception as e:
-            self.logger.error(f"Keepalive error: {e}")
-            self.update_status("Helper connection lost - restarting...", error=True)
-            self.log_message(f"ERROR: Lost connection to helper - {e}", level='error')
-            self.attempt_helper_restart()
-    
-    def attempt_helper_restart(self):
-        """Attempt to restart the helper daemon"""
-        # Cancel any existing keepalive
-        if self.keepalive_after_id:
-            self.root.after_cancel(self.keepalive_after_id)
-            self.keepalive_after_id = None
-        
-        self.log_message("Attempting to restart helper daemon...")
-        
-        # Try to connect to existing socket first
-        if os.path.exists(self.SOCKET_PATH):
-            try:
-                if self.helper.connect(self.SOCKET_PATH, timeout=self.SOCKET_TIMEOUT):
-                    self.log_message("✓ Reconnected to existing helper")
-                    self.update_status("Reconnected to helper daemon")
-                    self.start_keepalive()
-                    # Re-check EC status and sync frontlight state after reconnect
-                    self.root.after(500, self.check_ec_status)
+    def _set_window_icon(self):
+        """Set window icon from common system icon paths if available."""
+        icon_candidates = [
+            "/usr/share/icons/elementary-xfce/apps/48/preferences-desktop-display.png",
+            "/usr/share/icons/HighContrast/48x48/apps/preferences-desktop-display.png",
+            "/usr/share/icons/HighContrast/32x32/apps/preferences-desktop-display.png",
+            "/usr/share/icons/hicolor/48x48/status/display-brightness.png",
+        ]
+
+        for icon_path in icon_candidates:
+            if os.path.exists(icon_path):
+                try:
+                    icon_image = tk.PhotoImage(file=icon_path)
+                    self.root.iconphoto(True, icon_image)
+                    self.root._tinta_icon_image = icon_image
+                    self.logger.info(f"Using window icon: {icon_path}")
                     return
-            except:
-                pass
-        
-        # Need to launch new helper
-        self.log_message("Launching new helper daemon (password may be required)...")
-        self.update_status("Launching helper daemon...")
-        threading.Thread(target=self._launch_helper_thread, daemon=True).start()
+                except Exception:
+                    continue
+    
+    def _get_script_dir(self):
+        return os.path.dirname(os.path.abspath(__file__))
+
+    def _get_installer_path(self):
+        return os.path.join(self._get_script_dir(), 'scripts', 'install-systemd-helper-root.sh')
+
+    def _get_user_unit_source_path(self):
+        return os.path.join(
+            self._get_script_dir(),
+            'contrib',
+            'systemd',
+            'user',
+            'tinta4plus-disable-eink-output.service',
+        )
+
+    def _get_user_unit_dest_path(self):
+        return os.path.expanduser('~/.config/systemd/user/tinta4plus-disable-eink-output.service')
+
+    def _needs_user_unit_install_or_upgrade(self):
+        source = self._get_user_unit_source_path()
+        dest = self._get_user_unit_dest_path()
+        unit_name = os.path.basename(dest)
+
+        if not os.path.exists(source):
+            return True, f"User unit source not found: {source}"
+        if not os.path.exists(dest):
+            return True, None
+
+        try:
+            with open(source, 'rb') as source_file, open(dest, 'rb') as dest_file:
+                if source_file.read() != dest_file.read():
+                    return True, None
+        except Exception as e:
+            return True, f"Could not compare user unit: {e}"
+
+        result = subprocess.run(
+            ['systemctl', '--user', 'is-enabled', unit_name],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            return True, None
+
+        return False, None
+
+    def _needs_helper_install_or_upgrade(self):
+        """Use installer --check mode plus user-unit checks to detect drift or missing setup."""
+        installer = self._get_installer_path()
+        if not os.path.exists(installer):
+            return True, f"Installer not found: {installer}"
+
+        user_name = os.environ.get('SUDO_USER') or os.environ.get('USER') or 'taras'
+        command = [installer, '--check', '--source-dir', self._get_script_dir(), '--user', user_name]
+        result = subprocess.run(command, capture_output=True, text=True)
+
+        if result.returncode == 1:
+            return True, None
+
+        if result.returncode != 0:
+            details = (result.stderr or result.stdout or '').strip()
+            return True, details or f"Check failed with exit code {result.returncode}"
+
+        return self._needs_user_unit_install_or_upgrade()
+
+    def _is_current_process_in_helper_group(self):
+        """Return True when this running process has tinta4plus group in its group list."""
+        try:
+            helper_group = grp.getgrnam('tinta4plus')
+        except KeyError:
+            return False
+
+        return helper_group.gr_gid in os.getgroups()
+
+    def _run_helper_installer(self):
+        installer = self._get_installer_path()
+        if not os.path.exists(installer):
+            return False, f"Installer not found: {installer}"
+
+        user_name = os.environ.get('SUDO_USER') or os.environ.get('USER') or 'taras'
+        command = ['pkexec', installer, '--user', user_name, '--source-dir', self._get_script_dir()]
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode != 0:
+            details = (result.stderr or result.stdout or '').strip()
+            return False, details or f"Installer failed with exit code {result.returncode}"
+
+        return self._install_user_unit()
+
+    def _install_user_unit(self):
+        source = self._get_user_unit_source_path()
+        dest = self._get_user_unit_dest_path()
+        unit_name = os.path.basename(dest)
+
+        try:
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.copyfile(source, dest)
+        except Exception as e:
+            return False, f"Failed to install user unit: {e}"
+
+        commands = [
+            ['systemctl', '--user', 'daemon-reload'],
+            ['systemctl', '--user', 'enable', '--now', unit_name],
+        ]
+        for command in commands:
+            result = subprocess.run(command, capture_output=True, text=True)
+            if result.returncode != 0:
+                details = (result.stderr or result.stdout or '').strip()
+                return False, details or f"Command failed: {' '.join(command)}"
+
+        return True, None
+
+    def _prompt_install_or_upgrade(self):
+        needs_install, check_error = self._needs_helper_install_or_upgrade()
+        if check_error:
+            self.log_message(f"WARNING: Helper check failed: {check_error}", level='warning')
+
+        if not needs_install and self._is_current_process_in_helper_group():
+            return True
+
+        if needs_install:
+            prompt = (
+                "Tinta4Plus needs to install or update the system helper service "
+                "and startup display unit.\n\n"
+                "This uses pkexec for the privileged helper, then enables the user "
+                "display unit with systemctl --user enable --now.\n"
+                "Install now?"
+            )
+        else:
+            prompt = (
+                "Your user is not active in the 'tinta4plus' group in this session.\n\n"
+                "Tinta4Plus can refresh permissions via installer now, then you'll need to re-login\n"
+                "and restart the app. Continue?"
+            )
+
+        install_now = messagebox.askyesno("Install privileged helper", prompt)
+        if not install_now:
+            return False
+
+        self.update_status("Installing/updating helper service and startup display unit (password required)...")
+        self.log_message("Installing/updating helper service via pkexec and user display unit...")
+        ok, error = self._run_helper_installer()
+        if not ok:
+            self.log_message(f"ERROR: Helper install failed - {error}", level='error')
+            self.show_error_dialog(f"Helper install failed:\n\n{error}")
+            return False
+
+        if not self._is_current_process_in_helper_group():
+            self.show_info_dialog(
+                "Helper service installed/updated.\n\n"
+                "You must log out and log back in (or run 'newgrp tinta4plus' from a shell)\n"
+                "then restart Tinta4Plus."
+            )
+            self.log_message("Group membership update requires re-login before reconnect", level='warning')
+            return False
+
+        self.log_message("✓ Helper service and startup display unit installed/updated")
+        return True
+
+    def initialize_helper(self):
+        """Initialize connection to systemd socket-activated helper daemon."""
+        if not self._prompt_install_or_upgrade():
+            self.update_status("Helper service not installed")
+            return
+
+        try:
+            if self.helper.connect(self.SOCKET_PATH, timeout=self.SOCKET_TIMEOUT):
+                self.update_status("Connected to helper daemon")
+                self.log_message("Connected to helper daemon")
+                EInkControlGUI._start_event_watcher(self)
+                if getattr(self, "_event_watcher_poll_job", None) is None:
+                    EInkControlGUI._schedule_event_watcher_poll(self)
+                self._reconcile_from_live_state()
+                self.root.after(500, self.check_ec_status)
+                return
+        except Exception as e:
+            self.log_message(f"Failed to connect to helper socket: {e}", level='error')
+
+        self.update_status("Failed to connect to helper daemon", error=True)
+        self.show_error_dialog(
+            "Could not connect to helper daemon at /run/tinta4plus.sock.\n\n"
+            "Run installer or check:\n"
+            "  systemctl status tinta4plus-helper.socket"
+        )
+
+    def attempt_helper_restart(self):
+        """Attempt to reconnect to systemd socket-activated helper."""
+        self.log_message("Attempting to reconnect to helper daemon...")
+
+        try:
+            if self.helper.is_connected():
+                self.helper.disconnect()
+        except Exception as e:
+            self.logger.debug(f"Error during disconnect: {e}")
+
+        time.sleep(0.5)
+
+        try:
+            if self.helper.connect(self.SOCKET_PATH, timeout=self.SOCKET_TIMEOUT):
+                self.log_message("✓ Reconnected to helper daemon")
+                self.update_status("Reconnected to helper daemon")
+                EInkControlGUI._start_event_watcher(self)
+                if getattr(self, "_event_watcher_poll_job", None) is None:
+                    EInkControlGUI._schedule_event_watcher_poll(self)
+                self._reconcile_from_live_state()
+                self.root.after(500, self.check_ec_status)
+                return
+        except Exception as e:
+            self.logger.debug(f"Failed to reconnect helper socket: {e}")
+
+        self.log_message("ERROR: Helper reconnection failed", level='error')
+        self.update_status("Helper disconnected", error=True)
+        self.show_error_dialog(
+            "Lost connection to helper daemon.\n\n"
+            "Check service status:\n"
+            "  systemctl status tinta4plus-helper.socket\n"
+            "  systemctl status tinta4plus-helper.service"
+        )
     
     def check_ec_status(self):
         """Check EC access status and disable frontlight controls if Secure Boot enabled"""
@@ -772,9 +857,14 @@ class EInkControlGUI:
                         self.log_message(f"EC access not available: {error_msg}", level='error')
                 else:
                     self.log_message("EC access verified - frontlight controls enabled")
+                    self.brightness_scale.config(state='normal')
+                    self.secure_boot_warning.grid_remove()
                     # Sync GUI with actual EC state
                     self.sync_frontlight_state()
 
+        except KeyboardInterrupt:
+            self.logger.info("Interrupted during EC status check; closing application")
+            self.on_closing()
         except Exception as e:
             self.logger.error(f"Failed to check EC status: {e}")
             self.log_message(f"Warning: Could not verify EC status: {e}", level='error')
@@ -792,15 +882,22 @@ class EInkControlGUI:
                     self.brightness_label.config(text=str(brightness))
                     self.log_message(f"Synced brightness level: {brightness}")
 
+        except KeyboardInterrupt:
+            self.logger.info("Interrupted during frontlight sync; closing application")
+            self.on_closing()
         except Exception as e:
             self.logger.warning(f"Failed to sync frontlight state: {e}")
             self.log_message(f"Warning: Could not sync frontlight state from EC", level='error')
 
 
     def execute_helper_command(self, command, **params):
-        """Execute a command via helper and handle response"""
+        """Execute a command via helper and handle response with retry logic"""
         if not self.helper.is_connected():
-            self.show_error_dialog("Not connected to helper daemon")
+            error_msg = "Not connected to helper daemon"
+            last_error = self.helper.get_last_error()
+            if last_error:
+                error_msg += f"\n\nLast error: {last_error}"
+            self.show_error_dialog(error_msg)
             return None
 
         try:
@@ -817,190 +914,392 @@ class EInkControlGUI:
                 return response
             else:
                 error = response.get('error', 'Unknown error') if response else 'No response'
-                self.log_message(f"✗ Command failed: {error}", level='error')
-                self.show_error_dialog(f"Command failed:\n\n{error}")
+                self.log_message(f"✗ Command '{command}' failed: {error}", level='error')
+                self.show_error_dialog(f"Command '{command}' failed:\n\n{error}")
                 return None
 
+        except RuntimeError as e:
+            # Connection errors - trigger reconnection
+            self.log_message(f"✗ Connection error during '{command}': {e}", level='error')
+            self.update_status("Connection error - attempting restart...", error=True)
+            self.attempt_helper_restart()
+            self.show_error_dialog(f"Connection error:\n\n{e}\n\nAttempting to reconnect...")
+            return None
+        
         except Exception as e:
-            self.log_message(f"✗ Command error: {e}", level='error')
-            self.show_error_dialog(f"Command error:\n\n{e}")
+            self.log_message(f"✗ Command '{command}' error: {e}", level='error')
+            self.logger.error(f"Command error details: {e}", exc_info=True)
+            self.show_error_dialog(f"Command '{command}' error:\n\n{e}")
             return None
     
+    def _bind_activation_reconcile(self, window):
+        if window is None:
+            return
+
+        handler = getattr(self, "_on_window_activated", None)
+        if handler is None:
+            handler = lambda event: EInkControlGUI._on_window_activated(self, event)
+
+        try:
+            window.bind("<FocusIn>", handler, add="+")
+        except Exception as e:
+            self.logger.debug(f"Failed to bind activation reconcile handler: {e}")
+
+    def _on_window_activated(self, _event=None):
+        now = time.monotonic()
+        last_run = getattr(self, "_last_activation_reconcile_at", None)
+        debounce_window = getattr(self, "ACTIVATION_RECONCILE_DEBOUNCE_SECONDS", 0.5)
+        if last_run is not None and now - last_run < debounce_window:
+            return
+
+        self._last_activation_reconcile_at = now
+        self._reconcile_from_live_state()
+
+    def _ensure_floating_refresh_button(self):
+        if self.floating_refresh_button:
+            return
+
+        self.log_message("Creating floating refresh button...")
+        self.floating_refresh_button = FloatingRefreshButton(self.root, self.on_refresh_full, self.logger)
+        EInkControlGUI._bind_activation_reconcile(self, self.floating_refresh_button.window)
+
+    def _destroy_floating_refresh_button(self):
+        if not self.floating_refresh_button:
+            return
+
+        self.log_message("Destroying floating refresh button...")
+        self.floating_refresh_button.destroy()
+        self.floating_refresh_button = None
+
+    def _orientation_label_from_rotation(self, rotation):
+        return "Portrait" if rotation == "left" else "Landscape"
+
+    def sync_orientation_from_display_state(self):
+        button = getattr(self, "orientation_toggle_btn", None)
+        if button is None:
+            return None
+
+        active_display = self.display_mgr.get_active_display()
+        if not active_display:
+            button.config(state='disabled')
+            self.log_message("⚠ No active display for orientation sync", level='warning')
+            return None
+
+        rotation = self.display_mgr.get_display_rotation(active_display)
+        if rotation not in ("normal", "left"):
+            button.config(state='disabled')
+            self.log_message(f"⚠ Unsupported live rotation '{rotation}' on {active_display}", level='warning')
+            return None
+
+        self.orientation_rotation = rotation
+        label = EInkControlGUI._orientation_label_from_rotation(self, rotation)
+        button.config(text=f"Orientation: {label}", state='normal')
+        return rotation
+
+    def on_orientation_toggled(self):
+        active_display = self.display_mgr.get_active_display()
+        if not active_display:
+            self.log_message("⚠ Cannot rotate: no active display", level='error')
+            return
+
+        current_rotation = self.display_mgr.get_display_rotation(active_display)
+        if current_rotation not in ("normal", "left"):
+            current_rotation = self.orientation_rotation
+
+        if current_rotation not in ("normal", "left"):
+            self.log_message("⚠ Cannot rotate: unknown current orientation", level='error')
+            return
+
+        target_rotation = "left" if current_rotation == "normal" else "normal"
+        if not self.display_mgr.set_display_rotation(active_display, target_rotation):
+            self.log_message("⚠ Failed to apply orientation rotation", level='error')
+            return
+
+        confirmed_rotation = self.display_mgr.get_display_rotation(active_display)
+        if confirmed_rotation not in ("normal", "left"):
+            self.log_message("⚠ Rotation applied but live orientation could not be confirmed", level='error')
+            return
+
+        self.orientation_rotation = confirmed_rotation
+        label = EInkControlGUI._orientation_label_from_rotation(self, confirmed_rotation)
+        self.orientation_toggle_btn.config(text=f"Orientation: {label}", state='normal')
+
+        mode = get_display_state(self.display_mgr).get("mode")
+        remap_target = mode if mode in ("eink", "oled") else None
+        if remap_target is None or not _apply_input_mode(self.logger, remap_target):
+            self.log_message("⚠ Rotation succeeded but input remap failed", level='warning')
+        else:
+            reconcile_touch(
+                self.logger,
+                self.display_mgr,
+                target=remap_target,
+                reason="orientation_toggled",
+            )
+
+        save_orientation_preference(self.logger, confirmed_rotation)
+        self.update_status(f"Orientation set to {label}")
+        self.log_message(f"✓ Orientation set to {label}")
+
+    def sync_ui_from_display_state(self):
+        state = get_display_state(self.display_mgr)
+        mode = state["mode"]
+
+        if mode == "eink":
+            self.eink_enabled_var.set(True)
+            self.eink_toggle_btn.config(text="eInk Enabled", bg="green", fg="white")
+            self.btn_refresh.config(state='normal')
+            self.btn_set_dynamic.config(state='normal')
+            self.btn_set_reading.config(state='normal')
+            self._start_refresh_timer()
+            self._ensure_floating_refresh_button()
+            self.update_status("E-Ink display enabled")
+            EInkControlGUI.sync_orientation_from_display_state(self)
+            return state
+
+        self.eink_enabled_var.set(False)
+        self.eink_toggle_btn.config(text="eInk Disabled", bg="yellow", fg="black")
+        self.btn_refresh.config(state='disabled')
+        self.btn_set_dynamic.config(state='disabled')
+        self.btn_set_reading.config(state='disabled')
+        self._stop_refresh_timer()
+        self._destroy_floating_refresh_button()
+
+        if mode == "oled":
+            self.update_status("E-Ink display disabled")
+        else:
+            self.log_message(f"⚠ Detected display mode '{mode}', disabling eInk UI controls", level='warning')
+            self.update_status("Display state uncertain - controls disabled")
+
+        EInkControlGUI.sync_orientation_from_display_state(self)
+        return state
+
+    def _read_live_lid_state(self):
+        candidates = [
+            "/proc/acpi/button/lid/LID0/state",
+            "/proc/acpi/button/lid/LID/state",
+        ]
+        for path in candidates:
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    text = handle.read().lower()
+                if "closed" in text:
+                    return True
+                if "open" in text:
+                    return False
+            except FileNotFoundError:
+                continue
+            except Exception as e:
+                self.logger.debug(f"Failed reading lid state from {path}: {e}")
+
+        return False
+
+    def _start_lid_inhibitor(self):
+        process = getattr(self, "_lid_inhibitor_process", None)
+        if process is not None and process.poll() is None:
+            return
+
+        command = [
+            "systemd-inhibit",
+            "--what=handle-lid-switch",
+            "--who=Tinta4Plus",
+            "--why=Keep E-Ink active while lid events are managed by GUI",
+            "sleep",
+            "infinity",
+        ]
+
+        try:
+            self._lid_inhibitor_process = subprocess.Popen(
+                command,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self.log_message("Lid-close suspend inhibitor enabled")
+        except Exception as e:
+            self._lid_inhibitor_process = None
+            self.log_message(f"Failed to start lid-close inhibitor: {e}", level='warning')
+
+    def _stop_lid_inhibitor(self):
+        process = getattr(self, "_lid_inhibitor_process", None)
+        if process is None:
+            return
+
+        try:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=1.0)
+            self.log_message("Lid-close suspend inhibitor disabled")
+        except Exception as e:
+            self.log_message(f"Failed to stop lid-close inhibitor cleanly: {e}", level='warning')
+        finally:
+            self._lid_inhibitor_process = None
+
+    # Single policy owner for live E-Ink usability.
+    # Startup/reconnect/mode-switch/lid/RandR/activation triggers must feed into this
+    # reconciler instead of duplicating touch, inhibitor, or orientation policy elsewhere.
+    # This function is intentionally idempotent and safe to call frequently.
+    def _reconcile_from_live_state(self):
+        state = get_display_state(self.display_mgr)
+        mode = state.get("mode", "unknown")
+        lid_closed = bool(EInkControlGUI._read_live_lid_state(self))
+
+        if not hasattr(self, "_live_sync_state") or not isinstance(self._live_sync_state, dict):
+            self._live_sync_state = {
+                "display_mode": None,
+                "lid_closed": None,
+                "inhibitor_running": False,
+                "last_eink_orientation": None,
+            }
+
+        if mode == "eink":
+            EInkControlGUI._start_lid_inhibitor(self)
+        else:
+            EInkControlGUI._stop_lid_inhibitor(self)
+
+        previous_mode = self._live_sync_state.get("display_mode")
+        previous_lid_closed = self._live_sync_state.get("lid_closed")
+
+        active_display = self.display_mgr.get_active_display()
+        if active_display:
+            rotation = self.display_mgr.get_display_rotation(active_display)
+            if rotation in ("normal", "left"):
+                self._live_sync_state["last_eink_orientation"] = rotation
+
+            if mode == "eink":
+                desired_rotation = "left" if lid_closed else "normal"
+                no_effective_change = (
+                    previous_mode == mode
+                    and previous_lid_closed == lid_closed
+                    and rotation == desired_rotation
+                    and self._live_sync_state.get("last_eink_orientation") == desired_rotation
+                )
+
+                if not no_effective_change and rotation != desired_rotation:
+                    if self.display_mgr.set_display_rotation(active_display, desired_rotation):
+                        confirmed_rotation = self.display_mgr.get_display_rotation(active_display)
+                        if confirmed_rotation in ("normal", "left"):
+                            self._live_sync_state["last_eink_orientation"] = confirmed_rotation
+                        else:
+                            confirmed_rotation = desired_rotation
+                            self._live_sync_state["last_eink_orientation"] = confirmed_rotation
+
+                        if _apply_input_mode(self.logger, "eink"):
+                            reconcile_touch(
+                                self.logger,
+                                self.display_mgr,
+                                target="eink",
+                                reason="lid_state_reconcile",
+                            )
+                        else:
+                            self.log_message("⚠ Lid-driven rotation succeeded but input remap failed", level='warning')
+
+                        save_orientation_preference(self.logger, confirmed_rotation)
+                    else:
+                        self.log_message("⚠ Failed to apply lid-driven E-Ink rotation", level='warning')
+
+        process = getattr(self, "_lid_inhibitor_process", None)
+        inhibitor_running = bool(process is not None and process.poll() is None)
+
+        self._live_sync_state["display_mode"] = mode
+        self._live_sync_state["lid_closed"] = lid_closed
+        self._live_sync_state["inhibitor_running"] = inhibitor_running
+
+        # GUI is still updated from live state on Tk thread.
+        self.sync_ui_from_display_state()
+        return dict(self._live_sync_state)
+
+    def _start_event_watcher(self):
+        if getattr(self, "_event_watcher_process", None):
+            return
+
+        parent_conn, child_conn = Pipe(duplex=False)
+        process = Process(target=watch_events, args=(child_conn,), daemon=True)
+        process.start()
+        child_conn.close()
+
+        self._event_watcher_conn = parent_conn
+        self._event_watcher_process = process
+
+    def _stop_event_watcher(self):
+        conn = getattr(self, "_event_watcher_conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._event_watcher_conn = None
+
+        process = getattr(self, "_event_watcher_process", None)
+        if process is not None:
+            try:
+                if process.is_alive():
+                    process.terminate()
+                process.join(timeout=1.0)
+            except Exception as e:
+                self.logger.debug(f"Failed stopping event watcher process: {e}")
+            self._event_watcher_process = None
+
+    def _drain_event_watcher_notifications(self):
+        conn = getattr(self, "_event_watcher_conn", None)
+        if conn is None:
+            return
+
+        while conn.poll():
+            try:
+                message = conn.recv()
+            except (EOFError, OSError):
+                self.log_message("Event watcher connection closed", level='warning')
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                self._event_watcher_conn = None
+                return
+
+            event_type, payload = message if isinstance(message, tuple) and len(message) == 2 else (None, None)
+            if event_type in ("lid", "randr"):
+                self.root.after(0, self._reconcile_from_live_state)
+                continue
+            if event_type == "error":
+                self.log_message(f"Event watcher error: {payload}", level='error')
+
+    def _schedule_event_watcher_poll(self):
+        EInkControlGUI._drain_event_watcher_notifications(self)
+        self._event_watcher_poll_job = self.root.after(250, lambda: EInkControlGUI._schedule_event_watcher_poll(self))
+
     # === Event Handlers ===
     
     def on_eink_toggled(self):
-        """Handle E-Ink display toggle with automatic eDP switching"""
-        enabled = self.eink_enabled_var.get()
-        # Toggle the state
-        enabled = not enabled
+        """Handle E-Ink display toggle with shared switch logic."""
+        enabling = not self.eink_enabled_var.get()
 
-        if enabled:
-            # Enabling E-Ink
-            self.log_message("Enabling E-Ink display...")
-
-            # Step 0: Switch to High Contrast theme if enabled
-            if self.autoswitch_theme_var.get():
-                self.set_xfce_theme(self.THEME_HIGH_CONTRAST)
-
-            # Step 1: Enable E-Ink on eDP-2 first
-            self.log_message(f"Enabling E-Ink display on {self.DISPLAY_EINK} with {self.display_scale}x scale...")
-            if self.display_mgr.enable_display(self.DISPLAY_EINK, scale=self.display_scale):
-                self.log_message(f"✓ E-Ink display ({self.DISPLAY_EINK}) enabled with {self.display_scale}x scale")
+        if enabling:
+            ok = switch_to_eink(
+                self.display_mgr,
+                self.helper,
+                self.logger,
+                scale=self.display_scale,
+                autoswitch_theme=self.autoswitch_theme_var.get(),
+                enable_frontlight=True,
+                brightness_level=self.brightness_var.get(),
+            )
+            if ok:
+                self._reconcile_from_live_state()
             else:
-                self.log_message(f"⚠ Failed to enable E-Ink display on {self.DISPLAY_EINK}", level='error')
+                self.log_message("⚠ Failed to switch to E-Ink", level='error')
+            return
 
-            # Small delay to ensure display is fully enabled
-            time.sleep(1.0)
-
-            # Step 2: Enable E-Ink via USB TCON controller
-            response = self.execute_helper_command('enable-eink')
-
-            if response:
-                self.eink_enabled_var.set(True)
-                self.eink_toggle_btn.config(text="eInk Enabled", bg="green", fg="white")
-                self.update_status("E-Ink display enabled")
-
-                # Enable refresh button and mode buttons
-                self.btn_refresh.config(state='normal')
-                self.btn_set_dynamic.config(state='normal')
-                self.btn_set_reading.config(state='normal')
-
-                # Step 3: Enable frontlight automatically with current brightness
-                self.log_message("Enabling frontlight for E-Ink display...")
-                brightness_level = self.brightness_var.get()
-                frontlight_response = self.execute_helper_command('enable-frontlight',
-                                                                  brightness_level=brightness_level)
-                if frontlight_response:
-                    self.log_message(f"✓ Frontlight enabled with brightness {brightness_level}")
-                else:
-                    self.log_message("⚠ Failed to enable frontlight (may not be available)", level='error')
-
-                # Small delay before disabling OLED
-                time.sleep(0.5)
-
-                # Step 4: Disable OLED display on eDP-1 as the last step
-                self.log_message(f"Disabling OLED display on {self.DISPLAY_OLED}...")
-                if self.display_mgr.disable_display(self.DISPLAY_OLED):
-                    self.log_message(f"✓ OLED display ({self.DISPLAY_OLED}) disabled")
-                else:
-                    self.log_message(f"⚠ Failed to disable OLED display on {self.DISPLAY_OLED}", level='error')
-
-                # Start periodic refresh timer if configured
-                self._start_refresh_timer()
-
-                # Create floating refresh button
-                self.log_message("Creating floating refresh button...")
-                self.floating_refresh_button = FloatingRefreshButton(
-                    self.root,
-                    self.on_refresh_full,
-                    self.logger
-                )
-
+        ok = switch_to_oled(
+            self.display_mgr,
+            self.helper,
+            self.logger,
+            scale=self.display_scale,
+            autoswitch_theme=self.autoswitch_theme_var.get(),
+            script_dir=os.path.dirname(os.path.abspath(__file__)),
+        )
+        if ok:
+            self._reconcile_from_live_state()
         else:
-            # Disabling E-Ink
-            self.log_message("Preparing to disable E-Ink display...")
-
-            # Step 1: Stop periodic refresh timer first
-            self._stop_refresh_timer()
-
-            # Step 2: Destroy floating refresh button
-            if self.floating_refresh_button:
-                self.log_message("Destroying floating refresh button...")
-                self.floating_refresh_button.destroy()
-                self.floating_refresh_button = None
-
-            # Step 3: Disable refresh button and mode buttons
-            self.btn_refresh.config(state='disabled')
-            self.btn_set_dynamic.config(state='disabled')
-            self.btn_set_reading.config(state='disabled')
-
-            # Step 4: Display privacy image on E-Ink screen
-            image_path = self.EINK_DISABLED_IMAGE
-            if not os.path.exists(image_path):
-                # Try in script directory
-                script_dir = os.path.dirname(os.path.abspath(__file__))
-                image_path = os.path.join(script_dir, self.EINK_DISABLED_IMAGE)
-
-            if os.path.exists(image_path):
-                self.log_message(f"Displaying privacy image on {self.DISPLAY_EINK}...")
-                self.eink_image_process = self.display_mgr.display_fullscreen_image(
-                    self.DISPLAY_EINK,
-                    image_path
-                )
-
-                if self.eink_image_process:
-                    # Wait for image to fully render on E-Ink
-                    self.log_message("Waiting for image to render...")
-                    time.sleep(0.5)  # Give E-Ink time to display the image
-                else:
-                    self.log_message("Warning: Could not display privacy image", level='error')
-            else:
-                self.log_message(f"Warning: Privacy image not found: {self.EINK_DISABLED_IMAGE}", level='error')
-
-            # Step 4: Disable E-Ink via USB controller
-            self.log_message("Disabling E-Ink display via USB controller...")
-            response = self.execute_helper_command('disable-eink')
-
-            if response:
-                self.eink_enabled_var.set(False)
-                self.eink_toggle_btn.config(text="eInk Disabled", bg="yellow", fg="black")
-                self.update_status("E-Ink display disabled")
-
-                # Disable frontlight automatically when switching to OLED
-                self.log_message("Disabling frontlight...")
-                frontlight_response = self.execute_helper_command('disable-frontlight')
-                if frontlight_response:
-                    self.log_message("✓ Frontlight disabled")
-                else:
-                    self.log_message("⚠ Failed to disable frontlight", level='error')
-
-                time.sleep(2.0)  # Give E-Ink time to display the image
-
-                # Kill the image viewer process (image is now persisted on E-Ink)
-                if self.eink_image_process:
-                    try:
-                        self.eink_image_process.terminate()
-                        self.eink_image_process.wait(timeout=2)
-                        self.log_message("Closed image viewer (image persisted on E-Ink)")
-                    except:
-                        try:
-                            self.eink_image_process.kill()
-                        except:
-                            pass
-                    self.eink_image_process = None
-
-                # Step 1: Enable OLED display on eDP-1 first
-                self.log_message(f"Enabling OLED display on {self.DISPLAY_OLED} with {self.display_scale}x scale...")
-                if self.display_mgr.enable_display(self.DISPLAY_OLED, scale=self.display_scale):
-                    self.log_message(f"✓ OLED display ({self.DISPLAY_OLED}) enabled with {self.display_scale}x scale")
-                else:
-                    self.log_message(f"⚠ Failed to enable OLED display on {self.DISPLAY_OLED}", level='error')
-
-                # Small delay to ensure OLED is fully enabled
-                time.sleep(1.0)
-
-                # Step 5: Disable E-Ink on eDP-2 as the last step
-                self.log_message(f"Disabling E-Ink display on {self.DISPLAY_EINK}...")
-                if self.display_mgr.disable_display(self.DISPLAY_EINK):
-                    self.log_message(f"✓ E-Ink display ({self.DISPLAY_EINK}) disabled")
-                else:
-                    self.log_message(f"⚠ Failed to disable E-Ink display on {self.DISPLAY_EINK}", level='error')
-
-                # Step 6: Switch to Adwaita-dark theme if enabled
-                if self.autoswitch_theme_var.get():
-                    self.set_xfce_theme(self.THEME_ADWAITA_DARK)
-            else:
-                # Failed to disable - kill image viewer
-                if self.eink_image_process:
-                    try:
-                        self.eink_image_process.terminate()
-                        self.eink_image_process.wait(timeout=2)
-                    except:
-                        try:
-                            self.eink_image_process.kill()
-                        except:
-                            pass
-                    self.eink_image_process = None
+            self.log_message("⚠ Failed to switch to OLED", level='error')
     
     def on_refresh_full(self):
         """Perform full E-Ink refresh"""
@@ -1154,35 +1453,22 @@ class EInkControlGUI:
         """Handle window close"""
         self.logger.info("Application closing")
 
-        # If eInk is currently active, automatically switch back to OLED
-        # to display privacy image and prevent exposure of personal information
-        if self.eink_enabled_var.get():
-            self.log_message("eInk display is active - switching back to OLED before exit...")
-            self.logger.info("eInk active at exit - automatically switching to OLED")
-
-            # Trigger the toggle to switch back to OLED (this will display privacy image)
-            self.on_eink_toggled()
-
-            self.log_message("✓ Automatic switch to OLED completed")
+        # Do not change hardware display mode on exit.
+        # Persisted user preferences are already saved when changed.
 
         # Stop refresh timer
         self._stop_refresh_timer()
 
-        # Stop keepalive
-        if self.keepalive_after_id:
-            self.root.after_cancel(self.keepalive_after_id)
+        poll_job = getattr(self, "_event_watcher_poll_job", None)
+        if poll_job:
+            self.root.after_cancel(poll_job)
+            self._event_watcher_poll_job = None
+        EInkControlGUI._stop_event_watcher(self)
+        EInkControlGUI._stop_lid_inhibitor(self)
 
-        # Disconnect from helper (sends shutdown command)
+        # Disconnect from helper client socket
         if self.helper.is_connected():
             self.helper.disconnect()
-
-        # Terminate helper process if we launched it
-        if self.helper_process:
-            try:
-                self.helper_process.terminate()
-                self.helper_process.wait(timeout=2)
-            except:
-                pass
 
         self.root.destroy()
 
@@ -1359,22 +1645,31 @@ def show_disclaimer_dialog(parent=None):
         return False
 
 
+def setup_logger():
+    logger = logging.getLogger('tinta4plus-gui')
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(logging.Formatter('%(name)s - %(levelname)s - %(message)s'))
+
+    handlers = [stream_handler]
+    try:
+        file_handler = logging.FileHandler(LOG_FILE, mode='a')
+        file_handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+        handlers.append(file_handler)
+    except Exception as e:
+        print(f"Warning: could not open {LOG_FILE} for append logging: {e}", file=sys.stderr)
+
+    logger.handlers = handlers
+    return logger
+
+
 def main():
     """Entry point"""
-    HELPER_SCRIPT = '/usr/local/bin/HelperDaemon.py'  # Or use sys.argv[0] relative path
+    HELPER_SCRIPT = '/usr/local/lib/tinta4plus/HelperDaemon.py'
 
-    # Setup logging
-    log_handlers = [
-        logging.StreamHandler(),  # Console output
-        logging.FileHandler('/tmp/tinta4plus.log', mode='w')  # File output (overwrite mode)
-    ]
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-        handlers=log_handlers
-    )
-    logger = logging.getLogger('tinta4plus-gui')
+    logger = setup_logger()
 
     # Setup exception hook to log uncaught exceptions
     def handle_exception(exc_type, exc_value, exc_traceback):
@@ -1388,15 +1683,6 @@ def main():
 
     sys.excepthook = handle_exception
 
-    # Check if helper script exists
-    if not os.path.exists(HELPER_SCRIPT):
-        # Try relative path
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        alt_helper = os.path.join(script_dir, 'HelperDaemon.py')
-        if os.path.exists(alt_helper):
-            HELPER_SCRIPT = alt_helper
-            logger.info(f"Using helper at: {HELPER_SCRIPT}")
-    
     root = tk.Tk()
     root.withdraw()  # Hide the main window initially
 
